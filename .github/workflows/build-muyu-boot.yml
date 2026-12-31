@@ -47,12 +47,21 @@ jobs:
           cp -R drivers/DarwinBoot/DarwinBootPkg package/DarwinBootPkg
           ls -la package/DarwinBootPkg/Driver/DarwinBoot.inf
 
-      - name: Check out uefi-uke with submodules
+      - name: Check out uefi-uke (TongHuaQWQ @ uke, proven CI path)
+        uses: actions/checkout@v4
+        with:
+          repository: TongHuaQWQ/uefi-uke
+          ref: uke
+          submodules: recursive
+          path: uefi-uke
+
+      - name: Check out Allenwdk/uefi-uke (for prebuilt muyu.dtb)
         uses: actions/checkout@v4
         with:
           repository: Allenwdk/uefi-uke
-          submodules: recursive
-          path: uefi-uke
+          path: uefi-uke-aw
+          sparse-checkout: Resources/DTBs
+          sparse-checkout-cone-mode: false
 
       - name: Restore cached uke UEFI DXE binaries
         id: uefi-bins-cache
