@@ -116,12 +116,14 @@ jobs:
         run: |
           set -euo pipefail
           cp uefi-uke/Resources/DTBs/muyu.dtb muyu-patched.dtb
+          # set-or-create helper: fdtput without -c fails on missing node
+          dtbset() { fdtput "$@" 2>/dev/null || { fdtput -c "${@:1:3}"; fdtput "$@"; }; }
           # /reserved-memory/splash_region (board.toml [bootimg.dtb_node] #1)
-          fdtput -c -t s muyu-patched.dtb /reserved-memory/splash_region label cont_splash_region
-          fdtput -t sx muyu-patched.dtb /reserved-memory/splash_region reg 0x0 0xe3940000 0x0 0x2b00000
+          dtbset -t s muyu-patched.dtb /reserved-memory/splash_region label cont_splash_region
+          dtbset -t sx muyu-patched.dtb /reserved-memory/splash_region reg 0x0 0xe3940000 0x0 0x2b00000
           # /chosen initrd window (board.toml [bootimg.dtb_node] #2)
-          fdtput -c -t sx muyu-patched.dtb /chosen linux,initrd-start 0x1000000
-          fdtput -t sx muyu-patched.dtb /chosen linux,initrd-end 0x6000000
+          dtbset -t sx muyu-patched.dtb /chosen linux,initrd-start 0x1000000
+          dtbset -t sx muyu-patched.dtb /chosen linux,initrd-end 0x6000000
           dtc -I dtb -O dts -o /dev/null muyu-patched.dtb >/dev/null && echo "DTB valid"
 
       - name: Pack ANDROID! v4 UEFI boot image + SHA-256
