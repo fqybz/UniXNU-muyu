@@ -1,0 +1,160 @@
+name: build-muyu-boot
+
+# Build the muyu UEFI boot image (boot_a) on ubuntu-24.04:
+# BootShim + SILICIUM_UEFI.fd (ukePkg, device-verified on muyu hardware) + muyu DTB.
+# DTB = Allenwdk/uefi-uke Resources/DTBs/muyu.dtb + board.toml [bootimg.dtb_node] patches
+# (splash_region for ABL panel keep-alive; /chosen initrd window for the payload ramdisk).
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_mode:
+        description: 'EDK2 build target'
+        required: true
+        default: 'DEBUG'
+        type: choice
+        options:
+          - DEBUG
+          - RELEASE
+
+permissions:
+  contents: read
+
+jobs:
+  uefi:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - name: Check out uke device repository (for extract-uefi-binaries.py)
+        uses: actions/checkout@v4
+        with:
+          repository: TongHuaQWQ/UniXNU-uke-macOS
+          path: UniXNU-uke
+
+      - name: Check out UniXNU core (for UniXNUPkg & DarwinBootPkg)
+        uses: actions/checkout@v4
+        with:
+          repository: TongHuaQWQ/UniXNU
+          ref: macos
+          path: UniXNU
+
+      - name: Init DarwinBoot submodule (DarwinBootPkg)
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          git submodule update --init --depth 1 drivers/DarwinBoot
+          cp -R drivers/DarwinBoot/DarwinBootPkg package/DarwinBootPkg
+          ls -la package/DarwinBootPkg/Driver/DarwinBoot.inf
+
+      - name: Check out uefi-uke with submodules
+        uses: actions/checkout@v4
+        with:
+          repository: Allenwdk/uefi-uke
+          submodules: recursive
+          path: uefi-uke
+
+      - name: Restore cached uke UEFI DXE binaries
+        id: uefi-bins-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: uefi-uke/Binaries/uke
+          key: uke-uefi-binaries-v1-cn
+
+      - name: Extract uke UEFI DXE binaries from Xiaomi CDN Recovery ROM (on cache miss)
+        if: steps.uefi-bins-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          python3 UniXNU-uke/scripts/extract-uefi-binaries.py --rom cn --out uefi-uke/Binaries/uke
+
+      - name: Save uke UEFI DXE binaries cache
+        if: steps.uefi-bins-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: uefi-uke/Binaries/uke
+          key: uke-uefi-binaries-v1-cn
+
+      - name: Install host build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            build-essential clang lld llvm nasm uuid-dev \
+            gcc-aarch64-linux-gnu python3-venv python3-pip \
+            device-tree-compiler gettext mono-devel ca-certificates-mono
+          sudo curl -fsSL https://dist.nuget.org/win-x86-commandline/latest/nuget.exe -o /usr/local/lib/nuget.exe
+          printf '#!/bin/sh\nexec mono /usr/local/lib/nuget.exe "$@"\n' | sudo tee /usr/local/bin/nuget >/dev/null
+          sudo chmod +x /usr/local/bin/nuget
+          nuget help | head -n 3 || true
+          python3 -m venv .venv-edk2
+          .venv-edk2/bin/pip install --quiet --upgrade pip
+          .venv-edk2/bin/pip install --quiet -r uefi-uke/pip-requirements.txt
+          echo "$PWD/.venv-edk2/bin" >> "$GITHUB_PATH"
+
+      - name: Build uke UEFI (BootShim + SILICIUM_UEFI.fd)
+        working-directory: uefi-uke
+        env:
+          CLANGPDB_AARCH64_PREFIX: aarch64-linux-gnu-
+          UNIXNU_PACKAGE_DIR: ${{ github.workspace }}/UniXNU/package
+          DARWINBOOT_PACKAGE_DIR: ${{ github.workspace }}/UniXNU/drivers/DarwinBoot
+          BUILD_MODE: ${{ inputs.build_mode || 'DEBUG' }}
+        run: |
+          set -euo pipefail
+          ../.venv-edk2/bin/python3 ./build_uefi.py -d uke -r "$BUILD_MODE"
+          ls -lh BootShim/BootShim.bin "Build/ukePkg/${BUILD_MODE}_CLANGPDB/FV/SILICIUM_UEFI.fd"
+
+      - name: Patch muyu DTB (splash_region + initrd window)
+        run: |
+          set -euo pipefail
+          cp uefi-uke/Resources/DTBs/muyu.dtb muyu-patched.dtb
+          # /reserved-memory/splash_region (board.toml [bootimg.dtb_node] #1)
+          fdtput -c -t s muyu-patched.dtb /reserved-memory/splash_region label cont_splash_region
+          fdtput -t sx muyu-patched.dtb /reserved-memory/splash_region reg 0x0 0xe3940000 0x0 0x2b00000
+          # /chosen initrd window (board.toml [bootimg.dtb_node] #2)
+          fdtput -c -t sx muyu-patched.dtb /chosen linux,initrd-start 0x1000000
+          fdtput -t sx muyu-patched.dtb /chosen linux,initrd-end 0x6000000
+          dtc -I dtb -O dts -o /dev/null muyu-patched.dtb >/dev/null && echo "DTB valid"
+
+      - name: Pack ANDROID! v4 UEFI boot image + SHA-256
+        env:
+          BUILD_MODE: ${{ inputs.build_mode || 'DEBUG' }}
+        run: |
+          set -euo pipefail
+          mkdir -p out-uefi
+          python3 - "$BUILD_MODE" <<'PY'
+          import gzip, hashlib, pathlib, struct, sys
+
+          mode = sys.argv[1]
+          uefi = pathlib.Path('uefi-uke')
+          bs = (uefi / 'BootShim/BootShim.bin').read_bytes()
+          fd = (uefi / f'Build/ukePkg/{mode}_CLANGPDB/FV/SILICIUM_UEFI.fd').read_bytes()
+          payload = gzip.compress(bs + fd, compresslevel=9)
+          dtb = pathlib.Path('muyu-patched.dtb').read_bytes()
+          print(f'DTB: {len(dtb)} B')
+          kbytes = payload + dtb
+          boot_img = pathlib.Path('out-uefi/boot-muyu-unified.img')
+          hdr = bytearray(4096)
+          hdr[0:8] = b'ANDROID!'
+          struct.pack_into('<IIII', hdr, 8, len(kbytes), 0, 0x1E0001AC, 1584)
+          struct.pack_into('<I', hdr, 40, 4)  # header_version = 4
+          pad = (4096 - (len(kbytes) % 4096)) % 4096
+          boot_img.write_bytes(bytes(hdr) + kbytes + bytes(pad))
+          raw = boot_img.read_bytes()
+          assert raw[:8] == b'ANDROID!', 'Packed UEFI image missing ANDROID! magic'
+          sha = hashlib.sha256(raw).hexdigest()
+          (pathlib.Path('out-uefi/boot-muyu-unified.img.sha256')).write_text(
+              f'{sha}  boot-muyu-unified.img\n', encoding='utf-8'
+          )
+          print(f'[OK] Packed {boot_img} ({len(raw):,} B) sha256={sha}')
+          PY
+          ls -lh out-uefi/
+
+      - name: Upload UEFI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: muyu-boot-img
+          path: |
+            out-uefi/boot-muyu-unified.img
+            out-uefi/boot-muyu-unified.img.sha256
+          if-no-files-found: error
+          retention-days: 14
