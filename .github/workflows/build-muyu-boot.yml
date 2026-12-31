@@ -1,8 +1,8 @@
 name: build-muyu-boot
 
 # Build the muyu UEFI boot image (boot_a) on ubuntu-24.04:
-# BootShim + SILICIUM_UEFI.fd (ukePkg, device-verified on muyu hardware) + muyu DTB.
-# DTB = Allenwdk/uefi-uke Resources/DTBs/muyu.dtb + board.toml [bootimg.dtb_node] patches
+# BootShim + SILICIUM_UEFI.fd built with -d muyu (muyu.toml FD base 0xA7100000) + muyu DTB.
+# DTB = TongHuaQWQ/uefi-uke Resources/DTBs/muyu.dtb + board.toml [bootimg.dtb_node] patches
 # (splash_region for ABL panel keep-alive; /chosen initrd window for the payload ramdisk).
 
 on:
@@ -55,14 +55,6 @@ jobs:
           submodules: recursive
           path: uefi-uke
 
-      - name: Check out Allenwdk/uefi-uke (for prebuilt muyu.dtb)
-        uses: actions/checkout@v4
-        with:
-          repository: Allenwdk/uefi-uke
-          path: uefi-uke-aw
-          sparse-checkout: Resources/DTBs
-          sparse-checkout-cone-mode: false
-
       - name: Restore cached uke UEFI DXE binaries
         id: uefi-bins-cache
         uses: actions/cache/restore@v4
@@ -109,13 +101,14 @@ jobs:
           BUILD_MODE: ${{ inputs.build_mode || 'DEBUG' }}
         run: |
           set -euo pipefail
-          ../.venv-edk2/bin/python3 ./build_uefi.py -d uke -r "$BUILD_MODE"
-          ls -lh BootShim/BootShim.bin "Build/ukePkg/${BUILD_MODE}_CLANGPDB/FV/SILICIUM_UEFI.fd"
+          ../.venv-edk2/bin/python3 ./build_uefi.py -d muyu -r "$BUILD_MODE"
+          ls -lh BootShim/BootShim.bin "Build/muyuPkg/${BUILD_MODE}_CLANGPDB/FV/SILICIUM_UEFI.fd"
 
       - name: Patch muyu DTB (splash_region + initrd window)
         run: |
           set -euo pipefail
           cp uefi-uke/Resources/DTBs/muyu.dtb muyu-patched.dtb
+          # TongHuaQWQ/uefi-uke ships the muyu DTB alongside muyuPkg (same-ecosystem build)
           # -p auto-creates missing nodes along the path
           # /reserved-memory/splash_region (board.toml [bootimg.dtb_node] #1)
           fdtput -p -t s muyu-patched.dtb /reserved-memory/splash_region label cont_splash_region
@@ -137,7 +130,7 @@ jobs:
           mode = sys.argv[1]
           uefi = pathlib.Path('uefi-uke')
           bs = (uefi / 'BootShim/BootShim.bin').read_bytes()
-          fd = (uefi / f'Build/ukePkg/{mode}_CLANGPDB/FV/SILICIUM_UEFI.fd').read_bytes()
+          fd = (uefi / f'Build/muyuPkg/{mode}_CLANGPDB/FV/SILICIUM_UEFI.fd').read_bytes()
           payload = gzip.compress(bs + fd, compresslevel=9)
           dtb = pathlib.Path('muyu-patched.dtb').read_bytes()
           print(f'DTB: {len(dtb)} B')
